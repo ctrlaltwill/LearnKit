@@ -3136,6 +3136,7 @@ export class LearnKitExamGeneratorView extends ItemView {
               questionMode: modes.size > 1 ? "mixed" : draft.questions[0].type }),
           });
           if (!updated) throw new Error("Test no longer exists");
+          await this._testsDb?.persist();
           this._savedTests = this._testsDb?.listTests(25) ?? [];
           this._render();
         }).open();
