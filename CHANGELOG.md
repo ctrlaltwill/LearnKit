@@ -2,6 +2,23 @@
 
 All notable changes to LearnKit are summarized here.
 
+## 1.9.0 (2026-12-22)
+
+### Fixed
+- **Study plans no longer disappear.** Every view now shares one copy of the Coach database and only saves when something changed ([#230](https://github.com/ctrlaltwill/LearnKit/issues/230), [#227](https://github.com/ctrlaltwill/LearnKit/issues/227)).
+- **Renaming or moving a note or folder updates plan scopes** and saved presets that pointed at it, and the plan editor keeps notes a plan already has ([#227](https://github.com/ctrlaltwill/LearnKit/issues/227)).
+- **Cards are no longer deleted when a note has not synced yet.** Missing notes get a 7-day grace period, unreadable or excluded notes are left alone, and incomplete scans delete nothing ([#226](https://github.com/ctrlaltwill/LearnKit/issues/226)).
+- **Progress syncs between devices.** Each database records when it changed, the newer copy is validated and used, and unchanged databases no longer rewrite the file ([#223](https://github.com/ctrlaltwill/LearnKit/issues/223)).
+- **A single bad file no longer stops the plugin loading.** Corrupt `data.json` or database files are renamed to `.corrupt-<timestamp>` and the plugin starts fresh ([#231](https://github.com/ctrlaltwill/LearnKit/issues/231)).
+- **Coach sessions with several topics** now study all of them, and not-yet-due cards open instead of an empty session ([#225](https://github.com/ctrlaltwill/LearnKit/issues/225)).
+- **Companion Claude support** updated to current models (Opus 4.6, Sonnet 4.6, Opus/Sonnet/Haiku 4.5, Opus 4.1, 3.5 Haiku) and fixed the "Unexpected identifier event" error ([#198](https://github.com/ctrlaltwill/LearnKit/issues/198)).
+- **Edited tests save straight away** ([#197](https://github.com/ctrlaltwill/LearnKit/issues/197)).
+- Cloze cards inside code fences are restored in place; MathJax elements and vault resource URLs are kept by the sanitizer; nested sync folder parents are created; modal and flashcard Save button contrast fixed.
+
+### Added
+- Up to 12 study plans in the Coach instead of 4 ([#198](https://github.com/ctrlaltwill/LearnKit/issues/198)).
+- Companion replies follow your Obsidian language ([#219](https://github.com/ctrlaltwill/LearnKit/pull/219)).
+
 ## 1.8.6 (2026-10-16)
 
 ### Fixed
