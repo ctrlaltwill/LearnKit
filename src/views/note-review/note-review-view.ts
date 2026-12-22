@@ -89,7 +89,7 @@ export class LearnKitNoteReviewView extends ItemView {
       this._mdComponent = new Component();
       this._mdComponent.load();
     }
-    this._notesDb = new NoteReviewSqlite(this.plugin);
+    this._notesDb = NoteReviewSqlite.forPlugin(this.plugin);
     await this._notesDb.open();
     await this._refreshQueue(true);
     this._didEntranceAos = false;
@@ -110,12 +110,11 @@ export class LearnKitNoteReviewView extends ItemView {
     this._titleStripEl?.remove();
     this._titleStripEl = null;
     this._titleTimerHostEl = null;
-    if (this._notesDb) {
-      await this._notesDb.close();
-    }
+    // Shared with the plugin; do not close (a private close persisted a stale
+    // snapshot over newer note progress).
+    this._notesDb = null;
     this._mdComponent?.unload();
     this._mdComponent = null;
-    this._notesDb = null;
     resetAOS();
     await Promise.resolve();
   }

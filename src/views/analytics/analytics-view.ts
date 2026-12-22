@@ -173,10 +173,9 @@ export class LearnKitAnalyticsView extends ItemView {
 
   private async _hydrateExamAttempts(): Promise<void> {
     try {
-      const db = new ExamTestsSqlite(this.plugin);
+      const db = ExamTestsSqlite.forPlugin(this.plugin);
       await db.open();
       const nextAttempts = db.listAttempts(2000);
-      await db.close();
       const hadHydrated = this._examAttemptsHydrated;
       const prevCount = this._examAttemptsCache.length;
       this._examAttemptsCache = nextAttempts;
@@ -941,12 +940,11 @@ export class LearnKitAnalyticsView extends ItemView {
     // Query note DB for scheduled next 7 days
     let scheduledNext7d = 0;
     try {
-      const notesDb = new NoteReviewSqlite(this.plugin);
+      const notesDb = NoteReviewSqlite.forPlugin(this.plugin);
       await notesDb.open();
       const now = Date.now();
       const in7days = now + 7 * MS_DAY;
       scheduledNext7d = notesDb.countDueInRange(now, in7days);
-      await notesDb.close();
     } catch { /* graceful fallback */ }
 
     const formatTrend = (cur: number, prev: number, hasData: boolean) => {

@@ -148,9 +148,9 @@ export class LearnKitExamGeneratorView extends ItemView {
     this._header = createViewHeader({
       view: this, plugin: this.plugin, onToggleWide: () => this._applyMaxWidth(), });
     this._header.install("exam");
-    this._testsDb = new ExamTestsSqlite(this.plugin);
+    this._testsDb = ExamTestsSqlite.forPlugin(this.plugin);
     await this._testsDb.open();
-    this._coachDb = new CoachPlanSqlite(this.plugin);
+    this._coachDb = CoachPlanSqlite.forPlugin(this.plugin);
     await this._coachDb.open();
     this._savedTests = this._testsDb.listTests(25);
 
@@ -167,14 +167,10 @@ export class LearnKitExamGeneratorView extends ItemView {
     this._uninstallTakingKeydownHandler();
     this._savedTestsPopoverCleanup?.();
     this._savedTestsPopoverCleanup = null;
-    if (this._testsDb) {
-      await this._testsDb.close();
-      this._testsDb = null;
-    }
-    if (this._coachDb) {
-      await this._coachDb.close();
-      this._coachDb = null;
-    }
+    // Shared databases are closed once by the plugin on unload; closing our
+    // reference here used to persist a stale snapshot (#230/#227).
+    this._testsDb = null;
+    this._coachDb = null;
     this._header?.dispose();
     this._header = null;
     this._rootEl = null;
