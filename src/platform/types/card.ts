@@ -156,4 +156,10 @@ export type CardRecord = {
   createdAt?: number;
   updatedAt?: number;
   lastSeenAt?: number;
+  /**
+   * Set when a vault-wide sync did not find this card's note on this device
+   * (for example because Obsidian Sync had not delivered the file yet). The
+   * card is only removed once the grace period expires (#226).
+   */
+  missingSince?: number;
 };
