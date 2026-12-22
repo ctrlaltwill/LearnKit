@@ -39,9 +39,9 @@ export function normaliseSettingsInPlace(s: LearnKitSettings): void {
     "gpt-4.1": "gpt-4.1",
   };
   const LEGACY_ANTHROPIC_MODEL_MAP: Record<string, string> = {
-    "opus 4.6": "claude-opus-4-1",
-    "sonnet 4.6": "claude-sonnet-4-5",
-    "haiku 4.5": "claude-3-5-haiku-latest",
+    "opus 4.6": "claude-opus-4-6",
+    "sonnet 4.6": "claude-sonnet-4-6",
+    "haiku 4.5": "claude-haiku-4-5",
   };
   const LEGACY_XAI_MODEL_MAP: Record<string, string> = {
     "grok-4-1-fast-reasoning": "grok-4-0709",
