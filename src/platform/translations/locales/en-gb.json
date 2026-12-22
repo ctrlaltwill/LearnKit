@@ -1625,7 +1625,7 @@
   "ui.view.coach.health.subtitle": "At-a-glance breakdown of your study health",
   "ui.view.coach.health.title": "Study Plan Health",
   "ui.view.coach.notice.invalidExamDate": "Invalid exam date.",
-  "ui.view.coach.notice.maxPlans": "You can have up to 4 plans. Delete one to add another.",
+  "ui.view.coach.notice.maxPlans": "You can have up to {count} plans. Delete one to add another.",
   "ui.view.coach.notice.planMissing": "Plan no longer exists.",
   "ui.view.coach.notice.planUpdated": "Plan content updated.",
   "ui.view.coach.notice.saved": "Exam plan saved.",

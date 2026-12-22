@@ -26,11 +26,81 @@ import { getSqlJs } from "../integrations/anki/anki-sql";
 const SQLITE_MAGIC = "SQLite format 3";
 
 export type SyncedDbMeta = {
-  /** `store_snapshot.updated_at` for the single snapshot row, in epoch ms. */
-  updatedAt: number;
-  /** Length of the serialised snapshot payload. */
+  /** Logical timestamp (epoch ms) written on every persist, when readable. */
+  updatedAt: number | null;
+  /** Length of the serialised snapshot payload (bytes for table-backed DBs). */
   payloadLength: number;
 };
+
+/** Which LearnKit database is being validated. */
+export type SyncedDbKind = "flashcards" | "coach" | "notes" | "tests";
+
+const PRIMARY_TABLE_BY_KIND: Record<Exclude<SyncedDbKind, "flashcards">, string> = {
+  coach: "coach_plan",
+  notes: "note_state",
+  tests: "tests",
+};
+
+/** Map a database file name to its kind, defaulting to the flashcards store. */
+export function dbKindFromFileName(fileName: string): SyncedDbKind {
+  const name = String(fileName ?? "").toLowerCase();
+  if (name.startsWith("coach")) return "coach";
+  if (name.startsWith("notes")) return "notes";
+  if (name.startsWith("tests")) return "tests";
+  return "flashcards";
+}
+
+function tableExists(db: Database, table: string): boolean {
+  try {
+    const stmt = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?");
+    try {
+      stmt.bind([table]);
+      return stmt.step();
+    } finally {
+      stmt.free();
+    }
+  } catch {
+    return false;
+  }
+}
+
+function readMetaTableUpdatedAt(db: Database): number | null {
+  try {
+    if (!tableExists(db, "meta")) return null;
+    const stmt = db.prepare("SELECT value FROM meta WHERE key = 'updated_at'");
+    try {
+      if (!stmt.step()) return null;
+      const row = stmt.getAsObject() as { value?: unknown };
+      const value = Number(row.value);
+      return Number.isFinite(value) ? value : null;
+    } finally {
+      stmt.free();
+    }
+  } catch {
+    return null;
+  }
+}
+
+function readMaxRowUpdatedAt(db: Database, table: string): number | null {
+  try {
+    if (!tableExists(db, table)) return null;
+    const stmt = db.prepare(`SELECT MAX(updated_at) AS updated_at FROM ${table}`);
+    try {
+      if (!stmt.step()) return null;
+      const row = stmt.getAsObject() as { updated_at?: unknown };
+      const value = Number(row.updated_at);
+      return Number.isFinite(value) && value > 0 ? value : null;
+    } finally {
+      stmt.free();
+    }
+  } catch {
+    return null;
+  }
+}
+
+function readCompositeUpdatedAt(db: Database, kind: Exclude<SyncedDbKind, "flashcards">): number | null {
+  return readMetaTableUpdatedAt(db) ?? readMaxRowUpdatedAt(db, PRIMARY_TABLE_BY_KIND[kind]);
+}
 
 /** True when the bytes begin with the SQLite magic number. */
 export function hasSqliteHeader(bytes: Uint8Array | null | undefined): boolean {
@@ -69,13 +139,23 @@ function closeQuietly(db: Database | null): void {
  * row cannot be read. This is the ordering signal for adoption: it is written on
  * every persist, so it survives file mtimes being reset by a sync client.
  */
-export async function readSyncedDbMeta(bytes: Uint8Array | null | undefined): Promise<SyncedDbMeta | null> {
+export async function readSyncedDbMeta(
+  bytes: Uint8Array | null | undefined,
+  kind: SyncedDbKind = "flashcards",
+): Promise<SyncedDbMeta | null> {
   if (!hasSqliteHeader(bytes)) return null;
 
+  const buffer = bytes as Uint8Array;
   let db: Database | null = null;
   try {
     const SQL = await getSqlJs();
-    db = new SQL.Database(bytes as Uint8Array);
+    db = new SQL.Database(buffer);
+
+    if (kind !== "flashcards") {
+      const updatedAt = readCompositeUpdatedAt(db, kind);
+      if (updatedAt === null) return null;
+      return { updatedAt, payloadLength: buffer.byteLength };
+    }
 
     const stmt = db.prepare("SELECT updated_at, length(payload) AS payload_len FROM store_snapshot WHERE id = 1");
     try {
@@ -98,7 +178,7 @@ export async function readSyncedDbMeta(bytes: Uint8Array | null | undefined): Pr
 
 export type SyncedDbValidation =
   | { ok: true; meta: SyncedDbMeta }
-  | { ok: false; reason: "empty" | "not-sqlite" | "unreadable" | "no-snapshot" | "corrupt" };
+  | { ok: false; reason: "empty" | "not-sqlite" | "unreadable" | "no-snapshot" | "missing-table" | "corrupt" };
 
 /**
  * Full check before a synced database is allowed to replace the local one.
@@ -107,25 +187,41 @@ export type SyncedDbValidation =
  * database. That is the difference between "your progress did not sync" and
  * "your progress is gone".
  */
-export async function validateSyncedDb(bytes: Uint8Array | null | undefined): Promise<SyncedDbValidation> {
+export async function validateSyncedDb(
+  bytes: Uint8Array | null | undefined,
+  kind: SyncedDbKind = "flashcards",
+): Promise<SyncedDbValidation> {
   if (!bytes || bytes.byteLength === 0) return { ok: false, reason: "empty" };
   // A database with our snapshot cannot be smaller than a few pages.
   if (bytes.byteLength < 1024) return { ok: false, reason: "unreadable" };
   if (!hasSqliteHeader(bytes)) return { ok: false, reason: "not-sqlite" };
 
-  const meta = await readSyncedDbMeta(bytes);
-  if (!meta) return { ok: false, reason: "no-snapshot" };
-
+  const buffer = bytes;
   let db: Database | null = null;
   try {
     const SQL = await getSqlJs();
-    db = new SQL.Database(bytes);
+    db = new SQL.Database(buffer);
 
     const result = db.exec("PRAGMA integrity_check;");
     const value = result?.[0]?.values?.[0]?.[0];
     if (String(value ?? "").toLowerCase() !== "ok") {
       return { ok: false, reason: "corrupt" };
     }
+
+    if (kind !== "flashcards") {
+      const table = PRIMARY_TABLE_BY_KIND[kind];
+      if (!tableExists(db, table)) return { ok: false, reason: "missing-table" };
+      return {
+        ok: true,
+        meta: {
+          updatedAt: readCompositeUpdatedAt(db, kind),
+          payloadLength: buffer.byteLength,
+        },
+      };
+    }
+
+    const meta = await readSyncedDbMeta(bytes, kind);
+    if (!meta) return { ok: false, reason: "no-snapshot" };
 
     const probe = db.prepare("SELECT payload FROM store_snapshot WHERE id = 1");
     try {
@@ -143,6 +239,16 @@ export async function validateSyncedDb(bytes: Uint8Array | null | undefined): Pr
   } finally {
     closeQuietly(db);
   }
+}
+
+/**
+ * Validator bound to one database kind, for passing into
+ * `reconcileFromVaultSync`. Coach, notes and tests do not carry the flashcards
+ * `store_snapshot`, so the old flashcards-only validator rejected every synced
+ * copy of them as "no-snapshot" and they could never adopt (#223/#227).
+ */
+export function validateSyncedDbFor(kind: SyncedDbKind): (bytes: Uint8Array | null | undefined) => Promise<SyncedDbValidation> {
+  return (bytes) => validateSyncedDb(bytes, kind);
 }
 
 export type SyncDecision = "adopt" | "skip" | "skip-invalid";

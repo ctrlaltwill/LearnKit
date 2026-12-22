@@ -21,11 +21,14 @@ import { getSqlJs } from "../integrations/anki/anki-sql";
 import { log } from "./logger";
 import { invalidateGroupIndex } from "../../engine/indexing/group-index";
 import {
+  dbKindFromFileName,
   decideSyncAction,
   isConflictCopyName,
   readSyncedDbMeta,
   validateSyncedDb,
+  validateSyncedDbFor,
 } from "./sqlite-sync-guard";
+import { openSqliteBytes, quarantineCorruptSqliteFile } from "./sqlite-open-guard";
 
 const SCHEDULING_DIR = "scheduling";
 const FLASHCARDS_DB = "flashcards.db";
@@ -140,10 +143,12 @@ export async function reconcileFromVaultSync(
   plugin: LearnKitPlugin,
   dbFileName: string,
   pluginDbPath: string,
-  validate: typeof validateSyncedDb = validateSyncedDb,
+  validate?: typeof validateSyncedDb,
 ): Promise<boolean> {
   const vs = plugin.settings?.storage?.vaultSync;
   if (!vs?.enabled || !vs.folderPath) return false;
+  const kind = dbKindFromFileName(dbFileName);
+  const validator = validate ?? validateSyncedDbFor(kind);
 
   const adapter = plugin.app?.vault?.adapter as {
     exists?: (path: string) => Promise<boolean>;
@@ -165,7 +170,7 @@ export async function reconcileFromVaultSync(
     if (!vaultExists) return false;
 
     const vaultBytes = await readBinary(adapter, vaultPath);
-    const validation = await validate(vaultBytes);
+    const validation = await validator(vaultBytes);
 
     if (!validation.ok) {
       // Never let an unreadable file replace a good database. Leave both files
@@ -182,7 +187,7 @@ export async function reconcileFromVaultSync(
     ]);
 
     const localBytes = pluginExists ? await readBinary(adapter, pluginDbPath) : null;
-    const localMeta = pluginExists ? await readSyncedDbMeta(localBytes) : null;
+    const localMeta = pluginExists ? await readSyncedDbMeta(localBytes, kind) : null;
 
     const decision = decideSyncAction({
       vaultExists: true,
@@ -439,8 +444,20 @@ export class SqliteStore extends JsonStore {
     const exists = adapter.exists ? await adapter.exists(path) : false;
     if (exists) {
       const bytes = await readBinary(adapter, path);
-      db = bytes && bytes.byteLength > 0 ? new SQL.Database(bytes) : new SQL.Database();
-      this.loadedFromDisk = !!(bytes && bytes.byteLength > 0);
+      const opened = openSqliteBytes(SQL, bytes);
+      if (opened.ok) {
+        db = opened.db;
+        this.loadedFromDisk = true;
+      } else {
+        // A corrupt local database must not stop the plugin loading (#231).
+        // Keep the damaged bytes for manual recovery, then start fresh.
+        if (opened.reason !== "empty") {
+          log.warn(`flashcards database is ${opened.reason}; starting with a fresh store`);
+          await quarantineCorruptSqliteFile(adapter, path);
+        }
+        db = new SQL.Database();
+        this.loadedFromDisk = false;
+      }
     } else {
       db = new SQL.Database();
       this.loadedFromDisk = false;

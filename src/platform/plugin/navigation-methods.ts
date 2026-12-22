@@ -333,16 +333,18 @@ export function WithNavigationMethods<T extends Constructor<LearnKitPluginBase>>
       kind: "flashcard" | "note",
       by = 1,
     ): Promise<void> {
-      if (!this._coachDb) {
-        this._coachDb = new CoachPlanSqlite(this);
-        await this._coachDb.open();
-      }
+      // Always use the plugin's one shared coach database: opening a private
+      // copy here and persisting it used to write a stale snapshot over plans
+      // saved by the Coach view (#230/#227).
+      const coachDb = this._coachDb ?? CoachPlanSqlite.forPlugin(this);
+      this._coachDb = coachDb;
+      await coachDb.open();
       const d = new Date();
       d.setUTCHours(0, 0, 0, 0);
       const dayUtc = d.getTime();
       const scopeKey = scope.type === "vault" ? "" : String(scope.key || "");
-      this._coachDb.incrementProgress(dayUtc, scope.type, scopeKey, kind, by);
-      await this._coachDb.persist();
+      coachDb.incrementProgress(dayUtc, scope.type, scopeKey, kind, by);
+      await coachDb.persist();
     }
 
     openPluginSettingsInObsidian(): void {

@@ -15,6 +15,11 @@ import type { Database } from "sql.js";
 import type LearnKitPlugin from "../../main";
 import { getSqlJs } from "../integrations/anki/anki-sql";
 import { getSchedulingDirPath, copyDbToVaultSyncFolder, reconcileFromVaultSync } from "./sqlite-store";
+import { validateSyncedDbFor } from "./sqlite-sync-guard";
+import { openSqliteBytes, quarantineCorruptSqliteFile } from "./sqlite-open-guard";
+import { sharedSqliteDb } from "./sqlite-db-registry";
+import { log } from "./logger";
+import { retargetScopesForMove } from "../../views/shared/scope-retarget";
 
 const COACH_DB = "coach.db";
 
@@ -103,6 +108,9 @@ async function writeBinary(adapter: {
 function runSchema(db: Database): void {
   db.run("PRAGMA journal_mode = DELETE;");
   db.run("PRAGMA foreign_keys = ON;");
+
+  // Logical clock for vault-sync adoption. Written on every persist.
+  db.run("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);");
 
   db.run(`
     CREATE TABLE IF NOT EXISTS coach_plan (
@@ -220,9 +228,20 @@ export class CoachPlanSqlite {
   private plugin: LearnKitPlugin;
   private db: Database | null = null;
   private opened = false;
+  /** True when in-memory state differs from the last persisted file. */
+  private dirty = false;
 
   constructor(plugin: LearnKitPlugin) {
     this.plugin = plugin;
+  }
+
+  /** Shared per-plugin instance so no two callers hold stale snapshots (#230/#227). */
+  static forPlugin(plugin: object): CoachPlanSqlite {
+    return sharedSqliteDb(plugin, "coach", () => new CoachPlanSqlite(plugin as LearnKitPlugin));
+  }
+
+  hasUnsavedChanges(): boolean {
+    return this.dirty;
   }
 
   async open(): Promise<void> {
@@ -233,6 +252,8 @@ export class CoachPlanSqlite {
       mkdir?: (path: string) => Promise<void>;
       readBinary?: (path: string) => Promise<ArrayBuffer>;
       writeBinary?: (path: string, data: ArrayBuffer) => Promise<void>;
+      rename?: (oldPath: string, newPath: string) => Promise<void>;
+      copy?: (oldPath: string, newPath: string) => Promise<void>;
     } | null;
 
     if (!adapter) throw new Error("No vault adapter available");
@@ -242,18 +263,28 @@ export class CoachPlanSqlite {
     const path = getCoachDbPath(this.plugin);
 
     await ensureDir(adapter, dir);
-    await reconcileFromVaultSync(this.plugin, COACH_DB, path);
+    await reconcileFromVaultSync(this.plugin, COACH_DB, path, validateSyncedDbFor("coach"));
 
     const exists = adapter.exists ? await adapter.exists(path) : false;
     if (exists) {
       const bytes = await readBinary(adapter, path);
-      this.db = bytes && bytes.byteLength > 0 ? new SQL.Database(bytes) : new SQL.Database();
+      const outcome = openSqliteBytes(SQL, bytes);
+      if (outcome.ok) {
+        this.db = outcome.db;
+      } else {
+        if (outcome.reason !== "empty") {
+          log.warn(`coach database is ${outcome.reason}; starting fresh and keeping a copy`);
+          await quarantineCorruptSqliteFile(adapter, path);
+        }
+        this.db = new SQL.Database();
+      }
     } else {
       this.db = new SQL.Database();
     }
 
     runSchema(this.db);
     this.opened = true;
+    this.dirty = false;
   }
 
   async persist(): Promise<void> {
@@ -272,9 +303,20 @@ export class CoachPlanSqlite {
 
     await ensureDir(adapter, dir);
 
+    // Never rewrite the file with an untouched in-memory snapshot: that is how
+    // a background view used to erase plans saved by another instance.
+    if (!this.dirty && adapter.exists && (await adapter.exists(path))) return;
+
+    this.db.run("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);");
+    this.db.run(
+      "INSERT INTO meta(key, value) VALUES('updated_at', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      [String(Date.now())],
+    );
+
     const bytes = this.db.export();
     await writeBinary(adapter, path, bytes);
     await copyDbToVaultSyncFolder(this.plugin, COACH_DB, bytes);
+    this.dirty = false;
   }
 
   async close(): Promise<void> {
@@ -283,6 +325,7 @@ export class CoachPlanSqlite {
     this.db?.close();
     this.db = null;
     this.opened = false;
+    this.dirty = false;
   }
 
   /**
@@ -334,6 +377,7 @@ export class CoachPlanSqlite {
 
   upsertPlan(row: CoachPlanRow): void {
     if (!this.db) return;
+    this.dirty = true;
     this.db.run(
       `INSERT INTO coach_plan(
          plan_id, scope_type, scope_key, scope_name, plan_name, scope_data, exam_date_utc, intensity,
@@ -368,11 +412,13 @@ export class CoachPlanSqlite {
 
   deletePlan(planId: string): void {
     if (!this.db) return;
+    this.dirty = true;
     this.db.run("DELETE FROM coach_plan WHERE plan_id = ?", [planId]);
   }
 
   incrementProgress(dayUtc: number, scopeType: CoachScopeType, scopeKey: string, kind: CoachProgressRow["kind"], by = 1): void {
     if (!this.db) return;
+    this.dirty = true;
     const delta = Math.max(1, Math.floor(Number(by) || 1));
     this.db.run(
       `INSERT INTO coach_progress(day_utc, scope_type, scope_key, kind, count)
@@ -527,6 +573,7 @@ export class CoachPlanSqlite {
 
   upsertSavedScopePreset(row: SavedScopePresetRow): void {
     if (!this.db) return;
+    this.dirty = true;
     this.db.run(
       `INSERT INTO saved_scope_presets(
          preset_id, name, scopes_json, created_at, updated_at
@@ -541,6 +588,69 @@ export class CoachPlanSqlite {
 
   deleteSavedScopePreset(presetId: string): void {
     if (!this.db) return;
+    this.dirty = true;
     this.db.run("DELETE FROM saved_scope_presets WHERE preset_id = ?", [presetId]);
+  }
+
+  /**
+   * Re-point stored plans and saved scope presets after a note or folder is
+   * renamed/moved. Returns the number of rows changed. Does not persist; the
+   * caller decides when to write (#227).
+   */
+  retargetScopesAfterMove(oldPath: string, newPath: string): number {
+    const db = this.db;
+    if (!db) return 0;
+    let changed = 0;
+
+    const rewriteJsonScopes = (raw: string): { json: string; changed: boolean } => {
+      if (!raw) return { json: raw, changed: false };
+      try {
+        const parsed = JSON.parse(raw) as unknown;
+        if (!Array.isArray(parsed)) return { json: raw, changed: false };
+        const result = retargetScopesForMove(
+          parsed as Array<{ type: string; key: string; name?: string }>,
+          oldPath,
+          newPath,
+        );
+        if (!result.changed) return { json: raw, changed: false };
+        return { json: JSON.stringify(result.scopes), changed: true };
+      } catch {
+        return { json: raw, changed: false };
+      }
+    };
+
+    // Plans: single-scope rows plus multi-scope scope_data JSON.
+    const plans = this.listPlans();
+    for (const plan of plans) {
+      const single = retargetScopesForMove(
+        [{ type: plan.scope_type, key: plan.scope_key, name: plan.scope_name }],
+        oldPath,
+        newPath,
+      );
+      const scopeData = rewriteJsonScopes(plan.scope_data);
+      if (!single.changed && !scopeData.changed) continue;
+      const nextScope = single.scopes[0];
+      db.run(
+        `UPDATE coach_plan SET scope_key = ?, scope_name = ?, scope_data = ?, updated_at = ? WHERE plan_id = ?`,
+        [nextScope.key, nextScope.name ?? plan.scope_name, scopeData.json, Date.now(), plan.plan_id],
+      );
+      changed += 1;
+    }
+
+    // Saved presets: scopes_json array.
+    const presets = this.listSavedScopePresets();
+    for (const preset of presets) {
+      const rewritten = rewriteJsonScopes(preset.scopes_json);
+      if (!rewritten.changed) continue;
+      db.run("UPDATE saved_scope_presets SET scopes_json = ?, updated_at = ? WHERE preset_id = ?", [
+        rewritten.json,
+        Date.now(),
+        preset.preset_id,
+      ]);
+      changed += 1;
+    }
+
+    if (changed > 0) this.dirty = true;
+    return changed;
   }
 }

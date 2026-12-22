@@ -2641,6 +2641,20 @@ export async function syncQuestionBank(plugin: LearnKitPlugin, options?: { syncM
       if (q) q.lastSeenAt = 0;
     }
 
+    // Cards whose source note is missing from this device are kept for a
+    // grace period instead of being deleted on the first vault-wide sync.
+    // Obsidian Sync can deliver notes in a later pass (especially on mobile),
+    // and deleting a card (and its scheduling state) before the note arrives
+    // made whole decks look duplicated or reset (#226).
+    const MISSING_CARD_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
+    const vaultFilePaths = new Set(mdFiles.map((f) => f.path));
+    const scannedFilePaths = new Set<string>();
+    const failedFilePaths = new Set<string>();
+    const excludedFilePaths = new Set<string>();
+    for (const f of mdFiles) {
+      if (!shouldSyncFile(plugin, f)) excludedFilePaths.add(f.path);
+    }
+
     let idsInserted = 0;
     let anchorsRemoved = 0;
 
@@ -2804,6 +2818,7 @@ export async function syncQuestionBank(plugin: LearnKitPlugin, options?: { syncM
       try {
         let text = await vault.cachedRead(file);
         let plan = buildFilePlan(file, text);
+        scannedFilePaths.add(file.path);
         if (!plan.cards.length && !plan.edits.length) continue;
 
         if (plan.edits.length) {
@@ -2826,6 +2841,7 @@ export async function syncQuestionBank(plugin: LearnKitPlugin, options?: { syncM
         anchorsRemoved += plan.anchorsRemoved;
         parsedAll.push(...plan.cards);
       } catch (err) {
+        failedFilePaths.add(file.path);
         log.warn(`syncQuestionBank: skipping file "${file.path}" due to read/write error`, err);
       }
     }
@@ -3029,6 +3045,38 @@ export async function syncQuestionBank(plugin: LearnKitPlugin, options?: { syncM
     const removedReversedParents: string[] = [];
     const removedComboParents: string[] = [];
 
+    const isChildCardType = (cardType: string): boolean =>
+      cardType === "io-child" || cardType === "hq-child" || cardType === "cloze-child" || cardType === "reversed-child" || cardType === "combo-child";
+
+    // Snapshot the sweep: if the scan saw nothing (vault not ready) or far
+    // fewer cards than exist, refuse to delete anything and just keep the
+    // files that are missing from this device for now.
+    let seenParentCount = 0;
+    let missingFileParentCount = 0;
+    for (const id of Object.keys(plugin.store.data.cards || {})) {
+      const card = plugin.store.data.cards[id];
+      if (!card || isChildCardType(String(card.type))) continue;
+      if (card.lastSeenAt === now) {
+        seenParentCount += 1;
+        continue;
+      }
+      const sourcePath = String(card.sourceNotePath || "");
+      if (
+        sourcePath &&
+        !scannedFilePaths.has(sourcePath) &&
+        !failedFilePaths.has(sourcePath) &&
+        !excludedFilePaths.has(sourcePath) &&
+        !vaultFilePaths.has(sourcePath)
+      ) {
+        missingFileParentCount += 1;
+      }
+    }
+    const scanLooksIncomplete =
+      mdFiles.length === 0 ||
+      missingFileParentCount > Math.max(10, seenParentCount * 3);
+
+    let deferredRemovals = 0;
+
     for (const id of Object.keys(plugin.store.data.cards || {})) {
       const card = plugin.store.data.cards[id];
       if (!card) continue;
@@ -3037,6 +3085,40 @@ export async function syncQuestionBank(plugin: LearnKitPlugin, options?: { syncM
 
       if (card.lastSeenAt !== now) {
         const cardType = String(card.type);
+        const sourcePath = String(card.sourceNotePath || "");
+
+        // The note exists and was read successfully, but no longer contains
+        // this card: a definite deletion, remove it immediately (old behaviour).
+        const scannedWithoutCard = !!sourcePath && scannedFilePaths.has(sourcePath);
+
+        // The note exists on this device but could not be read, or is excluded
+        // from sync by the user's settings: leave the card alone.
+        const noteProtected = !!sourcePath && (failedFilePaths.has(sourcePath) || excludedFilePaths.has(sourcePath));
+
+        // The note could not be read or is excluded by settings: keep the card
+        // untouched and never mark it missing.
+        if (noteProtected) continue;
+
+        if (!scannedWithoutCard) {
+          if (scanLooksIncomplete) {
+            // Vault looks incomplete (0 files, or far fewer cards seen than
+            // exist). Keep everything rather than risk wiping progress.
+            deferredRemovals += 1;
+            continue;
+          }
+          const missingSince = typeof card.missingSince === "number" && card.missingSince > 0 ? card.missingSince : null;
+          if (missingSince === null) {
+            // First miss: remember when we first noticed the note was absent.
+            card.missingSince = now;
+            deferredRemovals += 1;
+            continue;
+          }
+          if (now - missingSince < MISSING_CARD_GRACE_MS) {
+            deferredRemovals += 1;
+            continue;
+          }
+          // Missing for longer than the grace period: fall through and delete.
+        }
         if (cardType === "io") removedIoParentData.push({ id: String(id), imageRef: card.imageRef || null, sourceNotePath: String(card.sourceNotePath || "") });
         if (cardType === "hq") removedHqParentIds.push(String(id));
         if (cardType === "cloze") removedClozeParents.push(String(id));
@@ -3159,6 +3241,7 @@ export async function syncQuestionBank(plugin: LearnKitPlugin, options?: { syncM
       removed,
       deletedDisplayCount,
       tagsDeleted,
+      deferredRemovals,
     };
   });
 }

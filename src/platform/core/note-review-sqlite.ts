@@ -12,6 +12,10 @@ import type { Database } from "sql.js";
 import type LearnKitPlugin from "../../main";
 import { getSqlJs } from "../integrations/anki/anki-sql";
 import { getSchedulingDirPath, copyDbToVaultSyncFolder, reconcileFromVaultSync } from "./sqlite-store";
+import { validateSyncedDbFor } from "./sqlite-sync-guard";
+import { openSqliteBytes, quarantineCorruptSqliteFile } from "./sqlite-open-guard";
+import { sharedSqliteDb } from "./sqlite-db-registry";
+import { log } from "./logger";
 
 const NOTES_DB = "notes.db";
 
@@ -86,6 +90,7 @@ function runSchema(db: Database): void {
 
   db.run("PRAGMA journal_mode = DELETE;");
   db.run("PRAGMA foreign_keys = ON;");
+  db.run("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);");
   db.run(`
     CREATE TABLE IF NOT EXISTS note_state (
       note_id TEXT PRIMARY KEY,
@@ -123,9 +128,20 @@ export class NoteReviewSqlite {
   private plugin: LearnKitPlugin;
   private db: Database | null = null;
   private opened = false;
+  /** True when in-memory state differs from the last persisted file. */
+  private dirty = false;
 
   constructor(plugin: LearnKitPlugin) {
     this.plugin = plugin;
+  }
+
+  /** Shared per-plugin instance so no two callers hold stale snapshots. */
+  static forPlugin(plugin: object): NoteReviewSqlite {
+    return sharedSqliteDb(plugin, "notes", () => new NoteReviewSqlite(plugin as LearnKitPlugin));
+  }
+
+  hasUnsavedChanges(): boolean {
+    return this.dirty;
   }
 
   async open(): Promise<void> {
@@ -136,6 +152,8 @@ export class NoteReviewSqlite {
       mkdir?: (path: string) => Promise<void>;
       readBinary?: (path: string) => Promise<ArrayBuffer>;
       writeBinary?: (path: string, data: ArrayBuffer) => Promise<void>;
+      rename?: (oldPath: string, newPath: string) => Promise<void>;
+      copy?: (oldPath: string, newPath: string) => Promise<void>;
     } | null;
 
     if (!adapter) throw new Error("No vault adapter available");
@@ -145,18 +163,28 @@ export class NoteReviewSqlite {
     const path = getNotesDbPath(this.plugin);
 
     await ensureDir(adapter, dir);
-    await reconcileFromVaultSync(this.plugin, NOTES_DB, path);
+    await reconcileFromVaultSync(this.plugin, NOTES_DB, path, validateSyncedDbFor("notes"));
 
     const exists = adapter.exists ? await adapter.exists(path) : false;
     if (exists) {
       const bytes = await readBinary(adapter, path);
-      this.db = bytes && bytes.byteLength > 0 ? new SQL.Database(bytes) : new SQL.Database();
+      const outcome = openSqliteBytes(SQL, bytes);
+      if (outcome.ok) {
+        this.db = outcome.db;
+      } else {
+        if (outcome.reason !== "empty") {
+          log.warn(`notes database is ${outcome.reason}; starting fresh and keeping a copy`);
+          await quarantineCorruptSqliteFile(adapter, path);
+        }
+        this.db = new SQL.Database();
+      }
     } else {
       this.db = new SQL.Database();
     }
 
     runSchema(this.db);
     this.opened = true;
+    this.dirty = false;
   }
 
   async persist(): Promise<void> {
@@ -175,9 +203,19 @@ export class NoteReviewSqlite {
 
     await ensureDir(adapter, dir);
 
+    // Skip rewriting an untouched snapshot (see CoachPlanSqlite.persist).
+    if (!this.dirty && adapter.exists && (await adapter.exists(path))) return;
+
+    this.db.run("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);");
+    this.db.run(
+      "INSERT INTO meta(key, value) VALUES('updated_at', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      [String(Date.now())],
+    );
+
     const bytes = this.db.export();
     await writeBinary(adapter, path, bytes);
     await copyDbToVaultSyncFolder(this.plugin, NOTES_DB, bytes);
+    this.dirty = false;
   }
 
   async close(): Promise<void> {
@@ -186,22 +224,23 @@ export class NoteReviewSqlite {
     this.db?.close();
     this.db = null;
     this.opened = false;
+    this.dirty = false;
   }
 
   /**
    * Close the in-memory database **without** persisting to disk.
-   * Use this when you want to discard a stale in-memory snapshot
-   * and re-open from disk to pick up writes made by another instance.
    */
   discard(): void {
     if (!this.opened) return;
     this.db?.close();
     this.db = null;
     this.opened = false;
+    this.dirty = false;
   }
 
   upsertNoteState(row: NoteReviewRow): void {
     if (!this.db) return;
+    this.dirty = true;
     const now = Date.now();
     this.db.run(
       `INSERT INTO note_state(
@@ -334,6 +373,7 @@ export class NoteReviewSqlite {
     }
 
     this.db.run("DELETE FROM note_state");
+    this.dirty = true;
     return Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
   }
 }

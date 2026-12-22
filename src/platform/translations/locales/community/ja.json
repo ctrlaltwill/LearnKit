@@ -1628,7 +1628,7 @@
   "ui.view.coach.health.subtitle": "学習状況の一目でわかる内訳",
   "ui.view.coach.health.title": "学習計画の健全性",
   "ui.view.coach.notice.invalidExamDate": "無効な試験日です。",
-  "ui.view.coach.notice.maxPlans": "最大4つの計画まで作成できます。追加するには一つ削除してください。",
+  "ui.view.coach.notice.maxPlans": "最大{count}つの計画まで作成できます。追加するには一つ削除してください。",
   "ui.view.coach.notice.planMissing": "計画はもう存在しません。",
   "ui.view.coach.notice.planUpdated": "計画の内容を更新しました。",
   "ui.view.coach.notice.saved": "試験計画を保存しました。",

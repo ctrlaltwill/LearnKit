@@ -64,6 +64,7 @@ import { LearnKitNoteReviewView } from "../../views/note-review/view/note-review
 import { LearnKitExamGeneratorView } from "../../views/exam-generator/exam-generator-view";
 import { LearnKitCoachView } from "../../views/coach";
 import { CoachPlanSqlite } from "../core/coach-plan-sqlite";
+import { closeSharedSqliteDbs } from "../core/sqlite-db-registry";
 import { syncQuestionBank, findOrphanedCards, pruneOrphanedCards } from "../integrations/sync/sync-engine";
 import { CardCreatorModal } from "../modals/card-creator-modal";
 import { ParseErrorModal } from "../modals/parse-error-modal";
@@ -163,11 +164,61 @@ export function WithLifecycleMethods<T extends Constructor<LearnKitPluginBase>>(
     async _retargetCardsAfterMove(oldPath: string, newPath: string): Promise<void> {
       try {
         const moved = this.store?.retargetSourceNotePath?.(oldPath, newPath) ?? 0;
-        if (moved <= 0) return;
-        await this.store.persist();
-        log.info(`rename: retargeted ${moved} card record(s) ${oldPath} -> ${newPath}`);
+        if (moved > 0) {
+          await this.store.persist();
+          log.info(`rename: retargeted ${moved} card record(s) ${oldPath} -> ${newPath}`);
+        }
       } catch (e) {
         log.swallow(`retarget cards after move ${oldPath} -> ${newPath}`, e);
+      }
+
+      // Coach plans and saved scope presets store note/folder paths as their
+      // scope keys, so they need re-pointing too (#227).
+      try {
+        const coachDb = CoachPlanSqlite.forPlugin(this);
+        await coachDb.open();
+        const changed = coachDb.retargetScopesAfterMove(oldPath, newPath);
+        if (changed > 0) {
+          await coachDb.persist();
+          log.info(`rename: retargeted ${changed} coach scope(s) ${oldPath} -> ${newPath}`);
+        }
+      } catch (e) {
+        log.swallow(`retarget coach scopes after move ${oldPath} -> ${newPath}`, e);
+      }
+    }
+
+    /**
+     * Preserve an unreadable `data.json` before defaults replace it (#231).
+     * Best-effort: a failure here must never stop the plugin loading.
+     */
+    async _quarantineCorruptDataJson(): Promise<void> {
+      try {
+        const adapter = this.app?.vault?.adapter as {
+          rename?: (oldPath: string, newPath: string) => Promise<void>;
+          copy?: (oldPath: string, newPath: string) => Promise<void>;
+          read?: (path: string) => Promise<string>;
+          write?: (path: string, data: string) => Promise<void>;
+        } | null;
+        const configDir = this.app?.vault?.configDir;
+        const pluginId = this.manifest?.id;
+        if (!adapter || !configDir || !pluginId) return;
+        const dir = `${configDir}/plugins/${pluginId}`;
+        const path = `${dir}/data.json`;
+        const backup = `${dir}/data.json.corrupt-${Date.now()}`;
+        if (typeof adapter.rename === "function") {
+          await adapter.rename(path, backup);
+          return;
+        }
+        if (typeof adapter.copy === "function") {
+          await adapter.copy(path, backup);
+          return;
+        }
+        if (typeof adapter.read === "function" && typeof adapter.write === "function") {
+          const raw = await adapter.read(path);
+          await adapter.write(backup, raw);
+        }
+      } catch (e) {
+        log.swallow("quarantine corrupt data.json", e);
       }
     }
 
@@ -374,7 +425,16 @@ export function WithLifecycleMethods<T extends Constructor<LearnKitPluginBase>>(
           ParseErrorModal,
         };
 
-        const root = (await this.loadData()) as unknown;
+        // A corrupt data.json must not abort the whole plugin load (#231):
+        // keep a copy of the unreadable file and carry on with defaults.
+        let root: unknown = null;
+        try {
+          root = await this.loadData();
+        } catch (e) {
+          log.error("could not read data.json; keeping a copy and loading defaults", e);
+          await this._quarantineCorruptDataJson();
+          root = null;
+        }
         const rootObj = isPlainObject(root) ? root : {};
 
         // Hydrate the flag cache from data.json, its only persistent store.
@@ -421,32 +481,49 @@ export function WithLifecycleMethods<T extends Constructor<LearnKitPluginBase>>(
 
         setDelimiter(this.settings.indexing.delimiter ?? "|");
 
-        await reconcileAllDbsFromVaultSync(this);
+        try {
+          await reconcileAllDbsFromVaultSync(this);
+        } catch (e) {
+          log.swallow("reconcile databases from vault sync on load", e);
+        }
         this._reportVaultSyncConflictCopies();
 
-        const hasSqlite = await isSqliteDatabasePresent(this);
-        const hasLegacyStore = isPlainObject(rootObj.store);
+        try {
+          const hasSqlite = await isSqliteDatabasePresent(this);
+          const hasLegacyStore = isPlainObject(rootObj.store);
 
-        if (hasSqlite) {
-          const sqliteStore = new SqliteStore(this);
-          await sqliteStore.open();
-          this.store = sqliteStore;
-        } else if (hasLegacyStore) {
-          // Legacy JSON → migrate to SQLite
-          const migratedToSqlite = await migrateJsonToSqlite(this, rootObj);
-          if (migratedToSqlite) {
+          if (hasSqlite) {
             const sqliteStore = new SqliteStore(this);
             await sqliteStore.open();
             this.store = sqliteStore;
+          } else if (hasLegacyStore) {
+            // Legacy JSON → migrate to SQLite
+            const migratedToSqlite = await migrateJsonToSqlite(this, rootObj);
+            if (migratedToSqlite) {
+              const sqliteStore = new SqliteStore(this);
+              await sqliteStore.open();
+              this.store = sqliteStore;
+            } else {
+              this.store = new JsonStore(this);
+              this.store.load(rootObj);
+            }
           } else {
-            this.store = new JsonStore(this);
-            this.store.load(rootObj);
+            // Fresh install — create empty SQLite store
+            const sqliteStore = new SqliteStore(this);
+            await sqliteStore.open();
+            this.store = sqliteStore;
           }
-        } else {
-          // Fresh install — create empty SQLite store
-          const sqliteStore = new SqliteStore(this);
-          await sqliteStore.open();
-          this.store = sqliteStore;
+        } catch (storeErr) {
+          // A damaged scheduling store must not stop the plugin loading (#231).
+          // Keep a working (JSON) store so notes, coach and settings still open.
+          log.error("failed to open scheduling store; falling back to JSON store", storeErr);
+          const fallback = new JsonStore(this);
+          try {
+            fallback.load(rootObj);
+          } catch (loadErr) {
+            log.swallow("load legacy store into fallback", loadErr);
+          }
+          this.store = fallback;
         }
 
         this._reminderEngine = new ReminderEngine(this);
@@ -486,8 +563,14 @@ export function WithLifecycleMethods<T extends Constructor<LearnKitPluginBase>>(
         this.registerView(LEGACY_VIEW_TYPE_EXAM_GENERATOR, (leaf: WorkspaceLeaf) => new LearnKitExamGeneratorView(leaf, this));
         this.registerView(LEGACY_VIEW_TYPE_COACH, (leaf: WorkspaceLeaf) => new LearnKitCoachView(leaf, this));
 
-        this._coachDb = new CoachPlanSqlite(this);
-        await this._coachDb.open();
+        try {
+          this._coachDb = CoachPlanSqlite.forPlugin(this);
+          await this._coachDb.open();
+        } catch (coachErr) {
+          // Coach must not take the whole plugin down with it (#231).
+          log.error("failed to open coach database", coachErr);
+          this._coachDb = null;
+        }
 
         this.addSettingTab(new LearnKitSettingsTab(this.app, this));
 
@@ -576,7 +659,11 @@ export function WithLifecycleMethods<T extends Constructor<LearnKitPluginBase>>(
           }
         }
 
-        await this.saveAll();
+        try {
+          await this.saveAll();
+        } catch (saveErr) {
+          log.error("initial save after load failed", saveErr);
+        }
         void this.refreshGithubStars();
         log.info("loaded");
       } catch (e) {
@@ -598,10 +685,11 @@ export function WithLifecycleMethods<T extends Constructor<LearnKitPluginBase>>(
       if (this.store instanceof SqliteStore) {
         void this.store.close().catch((e: unknown) => log.swallow("close sqlite store", e));
       }
-      if (this._coachDb) {
-        void this._coachDb.close().catch((e: unknown) => log.swallow("close coach sqlite", e));
-        this._coachDb = null;
-      }
+      // Close every shared database once (coach, notes, tests). Each one only
+      // writes when it has unsaved changes, so untouched snapshots are never
+      // rewritten over newer data.
+      void closeSharedSqliteDbs(this).catch((e: unknown) => log.swallow("close shared sqlite databases", e));
+      this._coachDb = null;
 
       this._bc = null;
       this._destroyRibbonIcons();

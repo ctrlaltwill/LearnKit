@@ -139,6 +139,9 @@ function formatShortDate(ts: number, locale: unknown): string {
   });
 }
 
+/** Upper bound on simultaneous study plans (#198; was hard-coded to 4). */
+const MAX_COACH_PLANS = 12;
+
 function planScopeId(plan: CoachPlanRow): string {
   return plan.plan_id;
 }
@@ -195,6 +198,11 @@ export class LearnKitCoachView extends ItemView {
   private _searchQuery = "";
   private _selectedScopeIds = new Set<string>();
   private _scopeLookup = new Map<string, Scope>();
+  /**
+   * Scopes that must stay selectable in the wizard even when the option list
+   * is capped: the plan being edited (#227) and scopes applied from a preset.
+   */
+  private _pinnedScopes = new Map<string, Scope>();
   private _examDateInput = "";
   private _intensity: CoachIntensity = "balanced";
   private _planName = "";
@@ -238,10 +246,10 @@ export class LearnKitCoachView extends ItemView {
     });
     this._header.install("coach");
 
-    this._coachDb = new CoachPlanSqlite(this.plugin);
+    this._coachDb = CoachPlanSqlite.forPlugin(this.plugin);
     await this._coachDb.open();
 
-    this._notesDb = new NoteReviewSqlite(this.plugin);
+    this._notesDb = NoteReviewSqlite.forPlugin(this.plugin);
     await this._notesDb.open();
 
     const defaultExamDate = Date.now() + (21 * MS_DAY);
@@ -288,13 +296,10 @@ export class LearnKitCoachView extends ItemView {
     }
     this._readinessRoot = null;
 
-    // Use discard() — NOT close() — so we never persist a stale
-    // in-memory snapshot that would overwrite real progress written
-    // by main.ts / note-review while this view was in the background.
-    if (this._coachDb) this._coachDb.discard();
+    // The databases are shared with the plugin (one instance per database),
+    // so closing the view only drops our references. Closing a private copy
+    // here was what used to overwrite plans/progress saved elsewhere (#230/#227).
     this._coachDb = null;
-
-    if (this._notesDb) this._notesDb.discard();
     this._notesDb = null;
 
     this._rootEl = null;
@@ -323,24 +328,19 @@ export class LearnKitCoachView extends ItemView {
   }
 
   /**
-   * Close and re-open both SQLite databases so we pick up any
-   * changes written by the note-review or main plugin while
-   * this view was in the background.
+   * Make sure both shared SQLite databases are open. Because every surface
+   * uses the same in-memory instance, anything written elsewhere (plugin,
+   * note review, tests) is already visible here.
    */
   private async _reloadDbs(): Promise<void> {
     try {
-      // Use discard() instead of close() so we do NOT persist the stale
-      // in-memory snapshot back to disk — we want to READ the fresh
-      // bytes that main.ts / note-review wrote while this view was away.
-      if (this._notesDb) { this._notesDb.discard(); this._notesDb = null; }
-      this._notesDb = new NoteReviewSqlite(this.plugin);
+      this._notesDb = NoteReviewSqlite.forPlugin(this.plugin);
       await this._notesDb.open();
-    } catch (e: unknown) { log.swallow("reload notesDb", e); }
+    } catch (e: unknown) { log.swallow("open notesDb", e); }
     try {
-      if (this._coachDb) { this._coachDb.discard(); this._coachDb = null; }
-      this._coachDb = new CoachPlanSqlite(this.plugin);
+      this._coachDb = CoachPlanSqlite.forPlugin(this.plugin);
       await this._coachDb.open();
-    } catch (e: unknown) { log.swallow("reload coachDb", e); }
+    } catch (e: unknown) { log.swallow("open coachDb", e); }
   }
 
   private _applyMaxWidth(): void {
@@ -414,9 +414,29 @@ export class LearnKitCoachView extends ItemView {
       });
     }
 
+    const previousLookup = new Map(this._scopeLookup);
     this._scopeLookup.clear();
     for (const option of options) {
       this._scopeLookup.set(toScopeId(option.scope), option.scope);
+    }
+
+    // Keep stored/selected scopes resolvable even when they fall outside the
+    // option caps above. Otherwise editing a plan silently dropped them (#227).
+    const ensureScope = (scope: Scope): void => {
+      const id = toScopeId(scope);
+      if (this._scopeLookup.has(id)) return;
+      this._scopeLookup.set(id, scope);
+      const label = scope.type === "note"
+        ? `Note: ${scope.name || scope.key}`
+        : scope.type === "folder"
+          ? `Folder: ${scope.key}`
+          : scope.name || scope.key;
+      options.push({ label, scope });
+    };
+    for (const scope of this._pinnedScopes.values()) ensureScope(scope);
+    for (const id of this._selectedScopeIds) {
+      const previous = previousLookup.get(id);
+      if (previous) ensureScope(previous);
     }
 
     return options;
@@ -481,11 +501,12 @@ export class LearnKitCoachView extends ItemView {
    * database or trigger needless vault sync copies on every render. It exists so
    * existing plans heal without the user having to recreate them.
    */
-  private _healPlanTargets(plans: CoachPlanRow[]): CoachPlanRow[] {
+  private async _healPlanTargets(plans: CoachPlanRow[]): Promise<CoachPlanRow[]> {
     if (!this._coachDb || !plans.length) return plans;
 
     const now = Date.now();
     const healed: CoachPlanRow[] = [];
+    let changed = false;
 
     for (const plan of plans) {
       const storedCards = Math.max(0, Number(plan.daily_flashcard_target) || 0);
@@ -509,6 +530,7 @@ export class LearnKitCoachView extends ItemView {
             updated_at: now,
           };
           this._coachDb.upsertPlan(next);
+          changed = true;
           log.info(
             `coach: plan ${plan.plan_id} daily target ${storedCards}/${storedNotes} -> ${targets.cards}/${targets.notes}`,
           );
@@ -520,6 +542,7 @@ export class LearnKitCoachView extends ItemView {
       healed.push(next);
     }
 
+    if (changed) await this._coachDb.persist();
     return healed;
   }
 
@@ -746,6 +769,22 @@ export class LearnKitCoachView extends ItemView {
       : "behind";
     tempPlan.status = status;
 
+    // Only write when something actually changed. Re-saving an identical plan
+    // on every render marked the database dirty and churned vault sync copies.
+    const existing = this._coachDb.listPlans().find((entry) => entry.plan_id === tempPlan.plan_id) ?? null;
+    const unchanged = !!existing
+      && existing.scope_type === tempPlan.scope_type
+      && existing.scope_key === tempPlan.scope_key
+      && existing.scope_name === tempPlan.scope_name
+      && existing.plan_name === tempPlan.plan_name
+      && existing.scope_data === tempPlan.scope_data
+      && existing.exam_date_utc === tempPlan.exam_date_utc
+      && existing.intensity === tempPlan.intensity
+      && existing.daily_flashcard_target === tempPlan.daily_flashcard_target
+      && existing.daily_note_target === tempPlan.daily_note_target
+      && existing.status === tempPlan.status;
+    if (unchanged) return;
+
     this._coachDb.upsertPlan(tempPlan);
 
     await this._coachDb.persist();
@@ -794,6 +833,7 @@ export class LearnKitCoachView extends ItemView {
     this._searchQuery = "";
     this._planName = "";
     this._selectedScopeIds.clear();
+    this._pinnedScopes.clear();
     this._wizardEditingPlanId = null;
     this._examDateInput = formatDateForInput(defaultExamDate);
     this._intensity = "balanced";
@@ -819,7 +859,9 @@ export class LearnKitCoachView extends ItemView {
     const scopes = this._scopesForPlan(plan);
     for (const scope of scopes) {
       const scopeId = toScopeId(scope);
-      if (this._scopeLookup.has(scopeId)) this._selectedScopeIds.add(scopeId);
+      // Keep the stored scope even if the option list is capped (#227).
+      this._pinnedScopes.set(scopeId, scope);
+      this._selectedScopeIds.add(scopeId);
     }
   }
 
@@ -1294,7 +1336,8 @@ export class LearnKitCoachView extends ItemView {
           this._selectedScopeIds.clear();
           for (const scope of preset.scopes) {
             const id = toScopeId(scope);
-            if (this._scopeLookup.has(id)) this._selectedScopeIds.add(id);
+            this._pinnedScopes.set(id, scope);
+            this._selectedScopeIds.add(id);
           }
           next.disabled = !this._selectedScopeIds.size;
           closePresetPopover();
@@ -1668,8 +1711,8 @@ export class LearnKitCoachView extends ItemView {
 
         const existingPlans = this._coachDb?.listPlans() ?? [];
         const primaryScope = selectedScopes[0];
-        if (existingPlans.length >= 4) {
-          new Notice(this._tx("ui.view.coach.notice.maxPlans", "You can have up to 4 plans. Delete one to add another."));
+        if (existingPlans.length >= MAX_COACH_PLANS) {
+          new Notice(this._tx("ui.view.coach.notice.maxPlans", "You can have up to {count} plans. Delete one to add another.", { count: MAX_COACH_PLANS }));
           return;
         }
 
@@ -2044,7 +2087,7 @@ export class LearnKitCoachView extends ItemView {
     }
 
     const freshPlans = this._coachDb.listPlans();
-    const maxPlans = 4;
+    const maxPlans = MAX_COACH_PLANS;
     const shownPlans = [...freshPlans].sort((a, b) => a.exam_date_utc - b.exam_date_utc || a.scope_name.localeCompare(b.scope_name)).slice(0, maxPlans);
     shell.classList.toggle("learnkit-coach-shell--empty", shownPlans.length === 0);
     const shownIds = new Set(shownPlans.map((plan) => planScopeId(plan)));
@@ -2097,7 +2140,14 @@ export class LearnKitCoachView extends ItemView {
       this._renderSelectedPlanBody(dashboardBody, activePlan, now);
     };
 
-    for (let idx = 0; idx < maxPlans; idx += 1) {
+    // Keep the familiar four-slot layout, but grow it as plans are added
+    // instead of rendering a dozen empty placeholders up front.
+    const visibleSlots = Math.min(
+      maxPlans,
+      Math.max(4, shownPlans.length + (shownPlans.length < maxPlans ? 1 : 0)),
+    );
+
+    for (let idx = 0; idx < visibleSlots; idx += 1) {
       const slot = switcherGrid.createDiv({ cls: "learnkit-coach-switcher-slot learnkit-coach-switcher-slot" });
       const plan = shownPlans[idx] ?? null;
 
@@ -2299,7 +2349,7 @@ export class LearnKitCoachView extends ItemView {
       shell.classList.add("aos-animate", "learnkit-aos-fallback", "learnkit-aos-fallback");
     }
 
-    const plans = this._healPlanTargets(this._coachDb.listPlans());
+    const plans = await this._healPlanTargets(this._coachDb.listPlans());
     if (!plans.length && !this._wizardVisible) this._wizardVisible = false;
 
     const scopeOptions = this._scopeOptions();

@@ -14,6 +14,10 @@ import type { Database } from "sql.js";
 import type LearnKitPlugin from "../../main";
 import { getSqlJs } from "../integrations/anki/anki-sql";
 import { getSchedulingDirPath, copyDbToVaultSyncFolder, reconcileFromVaultSync } from "./sqlite-store";
+import { validateSyncedDbFor } from "./sqlite-sync-guard";
+import { openSqliteBytes, quarantineCorruptSqliteFile } from "./sqlite-open-guard";
+import { sharedSqliteDb } from "./sqlite-db-registry";
+import { log } from "./logger";
 
 const EXAMS_DB = "tests.db";
 
@@ -22,6 +26,8 @@ type AdapterLike = {
   mkdir?: (path: string) => Promise<void>;
   readBinary?: (path: string) => Promise<ArrayBuffer>;
   writeBinary?: (path: string, data: ArrayBuffer) => Promise<void>;
+  rename?: (oldPath: string, newPath: string) => Promise<void>;
+  copy?: (oldPath: string, newPath: string) => Promise<void>;
 };
 
 export type SavedExamTestSummary = {
@@ -97,6 +103,7 @@ async function writeBinary(adapter: AdapterLike, path: string, bytes: Uint8Array
 function runSchema(db: Database): void {
   db.run("PRAGMA journal_mode = DELETE;");
   db.run("PRAGMA foreign_keys = ON;");
+  db.run("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);");
 
   db.run(`
     CREATE TABLE IF NOT EXISTS tests (
@@ -134,9 +141,20 @@ export class ExamTestsSqlite {
   private plugin: LearnKitPlugin;
   private db: Database | null = null;
   private opened = false;
+  /** True when in-memory state differs from the last persisted file. */
+  private dirty = false;
 
   constructor(plugin: LearnKitPlugin) {
     this.plugin = plugin;
+  }
+
+  /** Shared per-plugin instance so no two callers hold stale snapshots. */
+  static forPlugin(plugin: object): ExamTestsSqlite {
+    return sharedSqliteDb(plugin, "tests", () => new ExamTestsSqlite(plugin as LearnKitPlugin));
+  }
+
+  hasUnsavedChanges(): boolean {
+    return this.dirty;
   }
 
   async open(): Promise<void> {
@@ -150,18 +168,28 @@ export class ExamTestsSqlite {
     const path = getExamTestsDbPath(this.plugin);
 
     await ensureDir(adapter, dir);
-    await reconcileFromVaultSync(this.plugin, EXAMS_DB, path);
+    await reconcileFromVaultSync(this.plugin, EXAMS_DB, path, validateSyncedDbFor("tests"));
 
     const exists = adapter.exists ? await adapter.exists(path) : false;
     if (exists) {
       const bytes = await readBinary(adapter, path);
-      this.db = bytes && bytes.byteLength > 0 ? new SQL.Database(bytes) : new SQL.Database();
+      const outcome = openSqliteBytes(SQL, bytes);
+      if (outcome.ok) {
+        this.db = outcome.db;
+      } else {
+        if (outcome.reason !== "empty") {
+          log.warn(`tests database is ${outcome.reason}; starting fresh and keeping a copy`);
+          await quarantineCorruptSqliteFile(adapter, path);
+        }
+        this.db = new SQL.Database();
+      }
     } else {
       this.db = new SQL.Database();
     }
 
     runSchema(this.db);
     this.opened = true;
+    this.dirty = false;
   }
 
   async persist(): Promise<void> {
@@ -175,9 +203,20 @@ export class ExamTestsSqlite {
     const path = getExamTestsDbPath(this.plugin);
 
     await ensureDir(adapter, dir);
+
+    // Skip rewriting an untouched snapshot (see CoachPlanSqlite.persist).
+    if (!this.dirty && adapter.exists && (await adapter.exists(path))) return;
+
+    this.db.run("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);");
+    this.db.run(
+      "INSERT INTO meta(key, value) VALUES('updated_at', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      [String(Date.now())],
+    );
+
     const bytes = this.db.export();
     await writeBinary(adapter, path, bytes);
     await copyDbToVaultSyncFolder(this.plugin, EXAMS_DB, bytes);
+    this.dirty = false;
   }
 
   async close(): Promise<void> {
@@ -186,6 +225,7 @@ export class ExamTestsSqlite {
     this.db?.close();
     this.db = null;
     this.opened = false;
+    this.dirty = false;
   }
 
   saveTest(input: {
@@ -197,6 +237,7 @@ export class ExamTestsSqlite {
     if (!this.db) return "";
     const testId = randomId("test");
     const now = Date.now();
+    this.dirty = true;
     this.db.run(
       `INSERT INTO tests(test_id, label, source_summary, config_json, questions_json, created_at, updated_at)
        VALUES(?, ?, ?, ?, ?, ?, ?)`,
@@ -223,6 +264,7 @@ export class ExamTestsSqlite {
     if (!this.db) return "";
     const attemptId = randomId("attempt");
     const now = Date.now();
+    this.dirty = true;
     this.db.run(
       `INSERT INTO attempts(attempt_id, test_id, final_percent, auto_submitted, answers_json, results_json, created_at)
        VALUES(?, ?, ?, ?, ?, ?, ?)`,
@@ -336,13 +378,17 @@ export class ExamTestsSqlite {
   deleteTest(testId: string): boolean {
     if (!this.db) return false;
     this.db.run("DELETE FROM tests WHERE test_id = ?", [testId]);
-    return this.db.getRowsModified() > 0;
+    const changed = this.db.getRowsModified() > 0;
+    if (changed) this.dirty = true;
+    return changed;
   }
 
   updateTestLabel(testId: string, label: string): boolean {
     if (!this.db) return false;
     this.db.run("UPDATE tests SET label = ?, updated_at = ? WHERE test_id = ?", [label, Date.now(), testId]);
-    return this.db.getRowsModified() > 0;
+    const changed = this.db.getRowsModified() > 0;
+    if (changed) this.dirty = true;
+    return changed;
   }
 
   async updateTest(testId: string, input: { label: string; questionsJson: string; configJson: string }): Promise<boolean> {
@@ -351,6 +397,7 @@ export class ExamTestsSqlite {
     if (!previous) return false;
     this.db.run("UPDATE tests SET label = ?, questions_json = ?, config_json = ?, updated_at = ? WHERE test_id = ?",
       [input.label, input.questionsJson, input.configJson, Date.now(), testId]);
+    this.dirty = true;
     try {
       await this.persist();
     } catch (error) {

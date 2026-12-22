@@ -1627,7 +1627,7 @@
   "ui.view.coach.health.subtitle": "快速查看你的学习健康状况",
   "ui.view.coach.health.title": "学习计划健康度",
   "ui.view.coach.notice.invalidExamDate": "无效的考试日期。",
-  "ui.view.coach.notice.maxPlans": "你最多可以有 4 个计划。请删除一个再添加。",
+  "ui.view.coach.notice.maxPlans": "你最多可以有 {count} 个计划。请删除一个再添加。",
   "ui.view.coach.notice.planMissing": "计划已不存在。",
   "ui.view.coach.notice.planUpdated": "计划内容已更新。",
   "ui.view.coach.notice.saved": "考试计划已保存。",

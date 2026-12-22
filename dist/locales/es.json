@@ -1625,7 +1625,7 @@
   "ui.view.coach.health.subtitle": "Desglose rápido de la salud de tu estudio",
   "ui.view.coach.health.title": "Salud del plan de estudio",
   "ui.view.coach.notice.invalidExamDate": "Fecha de examen inválida.",
-  "ui.view.coach.notice.maxPlans": "Puedes tener hasta 4 planes. Elimina uno para añadir otro.",
+  "ui.view.coach.notice.maxPlans": "Puedes tener hasta {count} planes. Elimina uno para añadir otro.",
   "ui.view.coach.notice.planMissing": "El plan ya no existe.",
   "ui.view.coach.notice.planUpdated": "Contenido del plan actualizado.",
   "ui.view.coach.notice.saved": "Plan de examen guardado.",

@@ -726,7 +726,22 @@ async function readStreamingResponseText(args: {
 
   if (!response.body || typeof response.body.getReader !== "function") {
     const responseText = typeof response.text === "string" ? response.text : "";
-    if (!responseText.trim()) throw new Error("Streaming response body is not readable.");
+    const trimmed = responseText.trim();
+    if (!trimmed) throw new Error("Streaming response body is not readable.");
+
+    // Some transports buffer the whole body and hand it back as plain JSON
+    // instead of an SSE stream. Parse it defensively rather than feeding
+    // "event: ..." lines to JSON.parse (Safari reports that as
+    // `Unexpected identifier "event"`, #198).
+    const hasSseDataLine = /(^|\n)data:/.test(responseText);
+    if (!hasSseDataLine && trimmed.startsWith("{")) {
+      const token = extractDelta(trimmed);
+      if (token) {
+        onChunk(token);
+        return token;
+      }
+    }
+
     return appendStreamingPayloads({
       buffer: `${responseText}\n`,
       extractDelta,
@@ -2025,6 +2040,15 @@ function extractDeltaTextAnthropic(payload: string): string {
     if (json.type === "content_block_delta") {
       const delta = parseJsonFromUnknown(json.delta);
       if (typeof delta?.text === "string") return delta.text;
+    }
+    // Some fallbacks deliver a complete (non-streamed) Anthropic response.
+    if (Array.isArray(json.content)) {
+      let text = "";
+      for (const block of json.content) {
+        const obj = parseJsonFromUnknown(block);
+        if (obj?.type === "text" && typeof obj.text === "string") text += obj.text;
+      }
+      if (text) return text;
     }
   } catch {
     // Malformed chunk — skip

@@ -518,17 +518,11 @@ export function WithDataSyncMethods<T extends Constructor<LearnKitPluginBase>>(B
     };
 
     _clearAllNoteSchedulingState = async (): Promise<number> => {
-      const db = new NoteReviewSqlite(this);
-      let total = 0;
-
-      try {
-        await db.open();
-        total = db.clearAllNoteState();
-        await db.persist();
-      } finally {
-        await db.close().catch((e: unknown) => log.swallow("close note review sqlite after reset", e));
-      }
-
+      // Shared instance: never open a private copy and persist a stale snapshot.
+      const db = NoteReviewSqlite.forPlugin(this);
+      await db.open();
+      const total = db.clearAllNoteState();
+      await db.persist();
       return total;
     };
 
