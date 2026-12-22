@@ -2,6 +2,12 @@
 
 All notable changes to LearnKit are summarized here.
 
+## 1.9.1 (2026-12-22)
+
+### Fixed
+- **Re-release of 1.9.0.** The community directory scan of 1.9.0 ran in the two minutes between the release being published and its CI build attaching `main.js` and `manifest.json`, so the scan saw a release without the assets it needs. 1.9.1 carries the same code and is a fresh, self-consistent release to scan: tag, `manifest.json` version and release title all agree, with every asset attached before publication. No functional change from 1.9.0.
+- **DOMPurify 3.5.2**, outside the vulnerable range for the `SAFE_FOR_TEMPLATES` bypass advisories (GHSA-qm7q-q8h9-jg8q), so `npm audit --omit=dev` is clean again.
+
 ## 1.9.0 (2026-12-22)
 
 ### Fixed

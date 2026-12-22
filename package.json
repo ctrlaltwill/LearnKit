@@ -1,6 +1,6 @@
 {
   "name": "learnkit",
-  "version": "1.9.0",
+  "version": "1.9.1",
   "private": true,
   "type": "commonjs",
   "scripts": {
@@ -67,7 +67,7 @@
     "chartjs-plugin-annotation": "^3.1.0",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
-    "dompurify": "^3.4.17",
+    "dompurify": "^3.5.2",
     "fflate": "^0.8.3",
     "fzstd": "^0.1.1",
     "interactjs": "^1.10.27",
